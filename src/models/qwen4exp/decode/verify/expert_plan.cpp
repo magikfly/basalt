@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -180,10 +181,23 @@ bool Verifier::dm_sync(std::string& err) {
 unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->landed_pin != nullptr ? dm_->landed : nullptr; }
 
 bool Verifier::landed_ok() const {
-    if (landed_words() == nullptr || !landed_glue_) return false;
-    for (int t = 1; t <= max_t_; ++t)
-        if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr) return false;
-    return true;
+    if (landed_words() == nullptr || !landed_glue_ || !tail_on()) return false;
+    for (int t = 1; t <= solo_max_t(); ++t)
+        if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr || (ar_off_ ? stale_nr_[t] : stale_[t])) return false;
+    if (device_ < 0 || device_ >= 64) return false;
+    static std::atomic<int> cap[64];
+    int ok = cap[device_].load(std::memory_order_acquire);
+    if (ok == 0) {
+        int engines = 0, concurrent = 0, integrated = 1;
+        const bool queried =
+            cudaDeviceGetAttribute(&engines, cudaDevAttrAsyncEngineCount, device_) == cudaSuccess &&
+            cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentKernels, device_) == cudaSuccess &&
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) == cudaSuccess;
+        if (!queried) (void) cudaGetLastError();
+        ok = (queried && engines > 0 && concurrent != 0 && integrated == 0) ? 1 : 2;
+        cap[device_].store(ok, std::memory_order_release);
+    }
+    return ok == 1;
 }
 
 bool Verifier::landed_need(uint32_t round, std::string& err) {
@@ -200,7 +214,7 @@ bool Verifier::landed_need(uint32_t round, std::string& err) {
 }
 
 bool Verifier::dm_fence(cudaStream_t s) {
-    if (dm_ == nullptr) return true;
+    if (!tail_on()) return true;
     const OnDevice on_device(device_);
     if (fence_ev_ == nullptr && cudaEventCreateWithFlags(&fence_ev_, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();

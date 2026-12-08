@@ -17,6 +17,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -36,13 +37,21 @@ inline constexpr uint32_t kConversationFormat = 2;
 
 struct ConversationStoreBuffer;
 
+/// Whether the writer's queue takes an image of `bytes` behind `queued` bytes of images (waiting or being written):
+/// while they stay within `cap` together.  The cap is the RAM the images on their way to the disk hold at one time
+/// (--conversation-cache-disk-queue-mib), so an image larger than it is never taken.
+inline bool conversation_queue_takes(uint64_t queued, uint64_t bytes, uint64_t cap) {
+    return bytes <= cap && queued <= cap - bytes;
+}
+
 class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
-    void set_row_cells(int64_t cells) { row_cells_ = cells; }
+    void set_row_cells(int64_t cells) { row_cells_ = cells > 0 ? cells : 1; }
     struct Match {
         size_t index = 0;
         int64_t tokens = 0;
+        uint64_t entry_id = 0;
     };
     struct Stats {
         size_t files = 0, written = 0, restored = 0, evicted = 0, dropped = 0;
@@ -73,8 +82,12 @@ public:
     bool load(const Match& m, SavedConversation& out, std::string& error);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
+    /// a turn back) are dropped.  False, with nothing queued and a line that says why, when the image is larger than
+    /// the budget or than `queue_cap`, or the queue does not take it now (conversation_queue_takes).
     bool put(SavedConversation&& image, uint64_t queue_cap);
+    /// Whether the queue takes an image of `bytes` now (conversation_queue_takes): one that fits() may still wait for
+    /// the images ahead of it.  A caller asks before it copies a conversation off the card.
+    bool takes(uint64_t bytes, uint64_t queue_cap) const;
 
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
@@ -84,6 +97,10 @@ public:
 
     Stats stats() const;
     uint64_t queued_bytes() const;
+    /// Whether an image of `bytes` would be written: it is within the budget and within `queue_cap`, and the volume
+    /// keeps its floor free after the queue and the image.  A caller asks before it copies a conversation off the
+    /// card, so none is copied for the writer to drop.  Each refusal is said once, until it ends.
+    bool fits(uint64_t bytes, uint64_t queue_cap) const;
 
 private:
     struct Entry;
@@ -95,12 +112,22 @@ private:
     };
     void writer();
     bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
+    Entry* find_entry_locked(const Match& m) const;
     void evict_locked();
     void drop_locked(size_t index);
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
+    /// Whether the budget holds an image of `bytes` at all.  One larger would push every other conversation out and
+    /// then itself: it is not written, which is said once until a conversation is written again.
+    bool within_budget(uint64_t bytes) const;
+    /// Whether `queue_cap` holds an image of `bytes` at all.  One larger is not written, which is said once until a
+    /// conversation is written again.
+    bool within_queue(uint64_t bytes, uint64_t queue_cap) const;
 
     std::string dir_;
+    mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
+    mutable std::atomic<bool> over_said_{false};   ///< within_budget() said an image is larger than the budget
+    mutable std::atomic<bool> queue_said_{false};  ///< within_queue() said an image is larger than the queue's cap
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
     mutable std::mutex mu_;
@@ -108,7 +135,7 @@ private:
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
-    uint64_t queue_bytes_ = 0, clock_ = 0;
+    uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;
     bool stop_ = false, busy_ = false;
     Stats stats_;
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept

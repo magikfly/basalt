@@ -2,8 +2,9 @@
 // and checkpoints, read back cut at the match (from the write queue and from the files, in a fresh store as after a
 // restart; inside a K/V block, on a block's edge and in the tail), refused when a payload byte of a shared block changed
 // or the identity differs, written again a turn on with only its new state, stored as of its last checkpoint when its
-// live end is a reply past it, the directory kept to its budget, and only a chat's root and last three turn-end states
-// written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
+// live end is a reply past it, the directory kept to its budget (an image larger than the budget not written), an image
+// larger than the writer's queue cap not written, and only a chat's root and last three turn-end states written (a cut
+// at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/file.hpp"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -110,6 +112,7 @@ void check_cut(const SavedConversation& got, const SavedConversation& src, int64
     for (size_t i = 0; i < got.kv.size() && i < src.kv.size(); ++i) {
         const ConversationKv& k = got.kv[i];
         CHECK(k.cells == (at + kPage - 1) / kPage * kPage);
+        CHECK(k.held_from == src.kv[i].held_from);   // a draft layer's held cells, or not known (-1)
         CHECK(k.k.size() == (size_t) (k.cells * kHeads * kDim) && prefix_of(k.k, src.kv[i].k));
         CHECK(k.v.size() == (size_t) (k.cells * kHeads * kDim) && prefix_of(k.v, src.kv[i].v));
         CHECK(prefix_of(k.k_scale, src.kv[i].k_scale) && prefix_of(k.v_scale, src.kv[i].v_scale));
@@ -229,6 +232,79 @@ void compressed_rows(const std::string& dir) {
     check_at(got2, 5000, src.checkpoints[1]);
 }
 
+// Cell-major KV with fp16 pooled indexer rows (page_size = 1, row_cells = 4): both the queued-RAM load and a
+// restart disk load cut cleanly at positions that are not multiples of row_cells.
+void fp16_pooled_rows(const std::string& dir) {
+    constexpr int64_t kRowBytes = 656, kPool = 4, kPoolDim = 64, kPoolRowBytes = kPoolDim * 2;
+    std::vector<int32_t> ids(9001);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 11 + 3);
+    auto running = [&](size_t len) {
+        ConversationCheckpoint c;
+        c.ids.assign(ids.begin(), ids.begin() + (std::ptrdiff_t) len);
+        fill(c.state_a, 1u << 20);
+        return c;
+    };
+    SavedConversation src;
+    src.live = running(ids.size());
+    src.checkpoints.push_back(running(4097));
+    src.checkpoints.back().source = ConversationCheckpoint::kRoot;
+    src.checkpoints.push_back(running(5003));
+    for (int l = 0; l < 2; ++l) {
+        ConversationKv k;
+        k.format = 1;
+        k.page_size = 1;
+        k.cells = (int64_t) ids.size();
+        k.pooled_rows = (int64_t) ids.size() / kPool + 1;
+        k.idx_dim = kPoolDim;
+        fill(k.k, (size_t) k.cells * kRowBytes);
+        fill(k.pooled, (size_t) k.pooled_rows * kPoolRowBytes);
+        src.kv.push_back(std::move(k));
+    }
+    const auto check_at = [&](const SavedConversation& got, int64_t at, const ConversationCheckpoint& c) {
+        CHECK((int64_t) got.live.ids.size() == at);
+        CHECK(got.live.state_a == c.state_a);
+        CHECK(got.kv.size() == src.kv.size());
+        const int64_t want_rows = at / kPool + 1;
+        for (size_t i = 0; i < got.kv.size() && i < src.kv.size(); ++i) {
+            CHECK(got.kv[i].page_size == 1);
+            CHECK(got.kv[i].cells == at);
+            CHECK(got.kv[i].pooled_rows == want_rows);
+            CHECK(got.kv[i].k.size() == (size_t) at * kRowBytes && prefix_of(got.kv[i].k, src.kv[i].k));
+            CHECK(got.kv[i].pooled.size() == (size_t) want_rows * kPoolRowBytes &&
+                  prefix_of(got.kv[i].pooled, src.kv[i].pooled));
+        }
+    };
+    std::string err;
+    {
+        ConversationStore st;
+        st.set_row_cells(kPool);
+        CHECK(st.open(dir, 88, 1ull << 30, err));
+        SavedConversation copy = src;
+        CHECK(st.put(std::move(copy), 1ull << 30));
+        // read from the write queue before flush (exercises kv_part_bytes on fp16 pooled rows)
+        std::vector<int32_t> q(ids.begin(), ids.begin() + 4500);
+        q.push_back(-5);
+        auto mq = st.best(q.data(), q.size(), {}, true);
+        CHECK(mq.tokens == 4097);
+        SavedConversation gotq;
+        CHECK(st.load(mq, gotq, err));
+        check_at(gotq, 4097, src.checkpoints[0]);
+        st.flush();
+        CHECK(st.stats().written == 1);
+    }
+    ConversationStore st;   // fresh store from disk
+    st.set_row_cells(kPool);
+    CHECK(st.open(dir, 88, 1ull << 30, err));
+    std::vector<int32_t> p(ids.begin(), ids.begin() + 6000);
+    p.push_back(-5);
+    auto m = st.best(p.data(), p.size(), {}, true);
+    CHECK(m.tokens == 5003);
+    SavedConversation got;
+    CHECK(st.load(m, got, err));
+    check_at(got, 5003, src.checkpoints[1]);
+    CHECK(st.stats().files == 1);
+}
+
 int main() {
     const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
                             std::to_string((long long) basalt::platform::process_id());
@@ -237,6 +313,7 @@ int main() {
     const SavedConversation src = [&] {   // its live end far past the last checkpoint
         SavedConversation c = image(ids, {2048, 4096, 5000});
         c.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        c.kv.back().held_from = 1234;   // the draft layer's pages hold its own cells from there
         return c;
     }();
     const uint64_t id = 42;
@@ -315,6 +392,7 @@ int main() {
         for (size_t i = 0; i < next.kv.size(); ++i) {   // the old cells' bytes, then new ones
             ConversationKv k = longer.kv[i];
             const ConversationKv& old = src.kv[i];
+            k.held_from = old.held_from;   // a turn on, its draft pages hold its own cells from the same cell
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
             const ConversationBuffer* from[5] = {&old.k, &old.v, &old.k_scale, &old.v_scale, &old.pooled};
             for (int b = 0; b < 5; ++b) {
@@ -529,6 +607,315 @@ int main() {
         if (basalt::platform::list_files(dir2, rows_left))
             for (const auto& f : rows_left) basalt::platform::remove_file(dir2 + "/" + f.name);
         basalt::platform::remove_file(dir2);
+    }
+    {
+        const std::string dir3 = dir + "-fp16pool";
+        fp16_pooled_rows(dir3);
+        std::vector<basalt::platform::DirFile> pool_left;
+        if (basalt::platform::list_files(dir3, pool_left))
+            for (const auto& f : pool_left) basalt::platform::remove_file(dir3 + "/" + f.name);
+        basalt::platform::remove_file(dir3);
+    }
+    {
+        // Stale Match::index TOCTOU: erasing an earlier entry shifts indices in entries_.
+        // 1) A match on a surviving entry must still resolve to that entry (not its shifted neighbor).
+        // 2) A match on a dropped/superseded entry must miss cleanly without loading or deleting its shifted neighbor.
+        const std::string dir4 = dir + "-toctou";
+        std::string err;
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir4, id, 1ull << 30, err));
+        auto seq = [](int32_t base, size_t n) {
+            std::vector<int32_t> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = base + (int32_t) i;
+            return v;
+        };
+        const std::vector<int32_t> a = seq(10000, 500), b = seq(20000, 500), c = seq(30000, 500);
+        const SavedConversation sa = chat(a, {{200, Src::kRoot}, {500, Src::kTurnEnd}}),
+                                sb = chat(b, {{200, Src::kRoot}, {500, Src::kTurnEnd}}),
+                                sc = chat(c, {{200, Src::kRoot}, {500, Src::kTurnEnd}});
+        CHECK(st.put(SavedConversation(sa), 1ull << 30));
+        CHECK(st.put(SavedConversation(sb), 1ull << 30));
+        CHECK(st.put(SavedConversation(sc), 1ull << 30));
+        st.flush();
+
+        std::vector<int32_t> pa = a, pb = b;
+        pa.push_back(-1);
+        pb.push_back(-1);
+        const auto ma = st.best(pa.data(), pa.size(), {}, true);
+        const auto mb = st.best(pb.data(), pb.size(), {}, true);
+        CHECK(ma.tokens == 500 && mb.tokens == 500);
+
+        // Supersede A (drops entry 0, shifting B and C down by 1).
+        std::vector<int32_t> a2 = a;
+        for (int i = 0; i < 100; ++i) a2.push_back(90000 + i);
+        SavedConversation sa2 = chat(a2, {{200, Src::kRoot}, {500, Src::kTurnEnd}, {600, Src::kTurnEnd}});
+        CHECK(st.put(std::move(sa2), 1ull << 30));
+        st.flush();
+
+        // Surviving match B must load B (not C, which now sits at B's old index).
+        SavedConversation got_b;
+        CHECK(st.load_bytes(mb) > 0);
+        CHECK(st.load(mb, got_b, err));
+        CHECK(got_b.live.ids == b && same_state(got_b.live, sb.checkpoints[1]));
+
+        // Stale match A (superseded) must return false without loading B or deleting B from disk.
+        const size_t dropped_before = st.stats().dropped;
+        SavedConversation got_a;
+        CHECK(st.load_bytes(ma) == 0);
+        CHECK(!st.load(ma, got_a, err));
+        CHECK(st.stats().dropped == dropped_before);
+
+        // Also test mismatched-length neighbor: load() must not hit "no state at the match" and delete the neighbor.
+        const std::vector<int32_t> d = seq(40000, 520), e = seq(50000, 700);
+        const SavedConversation sd = chat(d, {{200, Src::kRoot}, {520, Src::kTurnEnd}}),
+                                se = chat(e, {{300, Src::kRoot}, {700, Src::kTurnEnd}});
+        CHECK(st.put(SavedConversation(sd), 1ull << 30));
+        CHECK(st.put(SavedConversation(se), 1ull << 30));
+        st.flush();
+        std::vector<int32_t> pd = d, pe = e;
+        pd.push_back(-1);
+        pe.push_back(-1);
+        const auto md = st.best(pd.data(), pd.size(), {}, true);
+        CHECK(md.tokens == 520);
+        std::vector<int32_t> d2 = d;
+        for (int i = 0; i < 80; ++i) d2.push_back(95000 + i);
+        CHECK(st.put(chat(d2, {{200, Src::kRoot}, {520, Src::kTurnEnd}, {600, Src::kTurnEnd}}), 1ull << 30));
+        st.flush();
+        const size_t dropped_before2 = st.stats().dropped;
+        SavedConversation got_d;
+        CHECK(!st.load(md, got_d, err));
+        CHECK(st.stats().dropped == dropped_before2);
+        const auto me = st.best(pe.data(), pe.size(), {}, true);
+        SavedConversation got_e;
+        CHECK(me.tokens == 700 && st.load(me, got_e, err) && got_e.live.ids == e);
+        remove_dir(dir4);
+    }
+    {
+        // Hybrid pooled-only (ratio=128) + per-position (k/v, no pooled rows) layout:
+        // verifies multi-block writes, cuts on exact 4096-cell block boundaries, queued & reopened loads.
+        const std::string dir5 = dir + "-hybrid";
+        remove_dir(dir5);
+        constexpr int64_t kRatio = 128, kHcaRow = 528, kDsaRow = 592, kIdxRow = 72;
+        std::vector<int32_t> hids(13000);   // > 8192 + kLiveSlack (4096) so the live tail is stored too
+        for (size_t i = 0; i < hids.size(); ++i) hids[i] = (int32_t) (i * 31 + 7);
+        SavedConversation hsrc;
+        hsrc.live = state(hids, hids.size());
+        for (size_t ck : {size_t(2048), size_t(4096), size_t(5000), size_t(8192)})
+            hsrc.checkpoints.push_back(state(hids, ck));
+        hsrc.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        // Layer 0: HCA compressed cache (pooled-only, k/v empty)
+        {
+            ConversationKv k;
+            k.format = 1;
+            k.page_size = 1;
+            k.cells = (int64_t) hids.size();
+            k.heads = 1;
+            k.head_dim = 512;
+            k.idx_dim = 512;
+            k.pooled_rows = k.cells / kRatio + 1;
+            fill(k.pooled, (size_t) (k.pooled_rows * kHcaRow));
+            hsrc.kv.push_back(std::move(k));
+        }
+        // Layer 1: DSA latent + indexer cache (k/v per position, pooled_rows = 0)
+        {
+            ConversationKv k;
+            k.format = 1;
+            k.page_size = 1;
+            k.cells = (int64_t) hids.size();
+            k.heads = 1;
+            k.head_dim = 576;
+            k.idx_dim = 128;
+            k.pooled_rows = 0;
+            fill(k.k, (size_t) (k.cells * kDsaRow));
+            fill(k.v, (size_t) (k.cells * kIdxRow));
+            hsrc.kv.push_back(std::move(k));
+        }
+        auto check_hybrid = [&](const SavedConversation& got, int64_t at, const ConversationCheckpoint& want) {
+            CHECK((int64_t) got.live.ids.size() == at && same_state(got.live, want));
+            CHECK(got.kv.size() == 2);
+            if (got.kv.size() != 2) return;
+            const ConversationKv& hca = got.kv[0];
+            const int64_t rows = at / kRatio + 1;
+            CHECK(hca.format == 1 && hca.page_size == 1 && hca.cells == at && hca.pooled_rows == rows);
+            CHECK(hca.k.size() == 0 && hca.v.size() == 0 && hca.pooled.size() == (size_t) (rows * kHcaRow));
+            CHECK(prefix_of(hca.pooled, hsrc.kv[0].pooled));
+            const ConversationKv& dsa = got.kv[1];
+            CHECK(dsa.format == 1 && dsa.page_size == 1 && dsa.cells == at && dsa.pooled_rows == 0);
+            CHECK(dsa.k.size() == (size_t) (at * kDsaRow) && dsa.v.size() == (size_t) (at * kIdxRow) && dsa.pooled.size() == 0);
+            CHECK(prefix_of(dsa.k, hsrc.kv[1].k) && prefix_of(dsa.v, hsrc.kv[1].v));
+        };
+        {
+            ConversationStore st;
+            st.set_row_cells(kRatio);
+            std::string err;
+            CHECK(st.open(dir5, 99, 1ull << 30, err));
+            CHECK(st.put(SavedConversation(hsrc), 1ull << 30));
+            // Queued RAM cut at 5000
+            std::vector<int32_t> p5(hids.begin(), hids.begin() + 6000);
+            p5.push_back(-9);
+            auto m5 = st.best(p5.data(), p5.size(), {}, true);
+            CHECK(m5.tokens == 5000);
+            SavedConversation got;
+            CHECK(st.load(m5, got, err));
+            check_hybrid(got, 5000, hsrc.checkpoints[2]);
+            st.flush();
+            CHECK(st.stats().written == 1);
+            // Disk cuts at 4096 (block edge), 5000 (mid-block), 8192 (second block edge)
+            for (const auto& [cut_at, ck_idx] : std::vector<std::pair<int64_t, size_t>>{{4096, 1}, {5000, 2}, {8192, 3}}) {
+                std::vector<int32_t> pc(hids.begin(), hids.begin() + (size_t) cut_at + 100);
+                pc.push_back(-9);
+                auto mc = st.best(pc.data(), pc.size(), {}, true);
+                CHECK(mc.tokens == cut_at);
+                SavedConversation gc;
+                CHECK(st.load(mc, gc, err));
+                check_hybrid(gc, cut_at, hsrc.checkpoints[ck_idx]);
+            }
+        }
+        {
+            // Reopen store and load full 13000-token live conversation (3 blocks + tail) from disk
+            ConversationStore st;
+            st.set_row_cells(kRatio);
+            std::string err;
+            CHECK(st.open(dir5, 99, 1ull << 30, err));
+            std::vector<int32_t> pf = hids;
+            pf.push_back(-9);
+            auto mf = st.best(pf.data(), pf.size(), {}, true);
+            CHECK(mf.tokens == 13000);
+            SavedConversation gf;
+            CHECK(st.load(mf, gf, err));
+            check_hybrid(gf, 13000, hsrc.live);
+        }
+        remove_dir(dir5);
+    }
+    {
+        // Queue cap & disk fits overflow guards, row_cells == 0 guard, and corrupt shared part cascading drop.
+        const std::string dir6 = dir + "-hardening";
+        std::string err;
+        ConversationStore st;
+        st.set_row_cells(0);   // must clamp to >= 1 instead of dividing by zero
+        CHECK(st.open(dir6, id, 1ull << 30, err));
+        CHECK(!st.fits(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max()));
+
+        auto seq = [](int32_t base, size_t n) {
+            std::vector<int32_t> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = base + (int32_t) i;
+            return v;
+        };
+        const std::vector<int32_t> a = seq(60000, 600);
+        SavedConversation sa = chat(a, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
+        // Keep only non-pooled K/V so row_cells == 0 (clamped to 1) round-trips cleanly without divide-by-zero.
+        sa.kv = {kv_layer((int64_t) a.size(), false)};
+
+        // The queue's cap bounds the images on their way to the disk together, so also each alone (no uint64 wrap at
+        // either end).
+        CHECK(conversation_queue_takes(0, 4ull << 30, 4ull << 30));
+        CHECK(!conversation_queue_takes(0, (4ull << 30) + 1, 4ull << 30));
+        CHECK(conversation_queue_takes(1ull << 30, 3ull << 30, 4ull << 30));
+        CHECK(!conversation_queue_takes(1ull << 30, (3ull << 30) + 1, 4ull << 30));
+        CHECK(!conversation_queue_takes(0, 1, 0));
+        CHECK(!conversation_queue_takes(0, std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max() - 1));
+        CHECK(!conversation_queue_takes(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max(),
+                                        std::numeric_limits<uint64_t>::max()));
+
+        // An image larger than the cap is not written, whatever the budget and the volume hold.
+        CHECK(!st.fits(sa.bytes(), 16));
+        CHECK(!st.takes(sa.bytes(), 16));
+        CHECK(!st.put(SavedConversation(sa), 16));
+        CHECK(st.queued_bytes() == 0);
+        st.flush();
+        CHECK(st.stats().files == 0 && st.stats().written == 0);
+
+        // One the cap holds exactly is.
+        CHECK(st.takes(sa.bytes(), sa.bytes()));
+        CHECK(st.put(SavedConversation(sa), sa.bytes()));
+        st.flush();
+        CHECK(st.queued_bytes() == 0);
+        CHECK(st.stats().files == 1 && st.stats().written == 1);
+
+        // Load with row_cells == 0 works cleanly without divide-by-zero.
+        std::vector<int32_t> pa = a;
+        pa.push_back(-1);
+        const auto ma = st.best(pa.data(), pa.size(), {}, true);
+        CHECK(ma.tokens == 600 && st.load_bytes(ma) > 0);
+        SavedConversation got_ok;
+        CHECK(st.load(ma, got_ok, err) && got_ok.live.ids == a);
+        remove_dir(dir6);
+
+        // An image larger than the whole budget is not written: it would push every other conversation out, then
+        // itself. The conversation the store holds stays.
+        const std::string dir8 = dir + "-over-budget";
+        const std::vector<int32_t> big_ids = seq(90000, 20000);
+        const SavedConversation big = chat(big_ids, {{200, Src::kRoot}, {20000, Src::kTurnEnd}});
+        const uint64_t budget8 = sa.bytes() * 2;
+        CHECK(big.bytes() > budget8);
+        ConversationStore st8;
+        st8.set_row_cells(4);
+        CHECK(st8.open(dir8, id, budget8, err));
+        CHECK(st8.put(SavedConversation(sa), 1ull << 30));
+        st8.flush();
+        CHECK(!st8.fits(big.bytes(), 1ull << 30));
+        CHECK(!st8.put(SavedConversation(big), 1ull << 30));
+        CHECK(st8.queued_bytes() == 0);
+        st8.flush();
+        CHECK(st8.stats().files == 1 && st8.stats().written == 1 && st8.stats().evicted == 0);
+        std::vector<int32_t> pbig = big_ids;
+        pbig.push_back(-1);
+        CHECK(st8.best(pbig.data(), pbig.size(), {}, true).tokens == 0);
+        CHECK(st8.best(pa.data(), pa.size(), {}, true).tokens == 600);
+        remove_dir(dir8);
+
+        // Corrupt a shared root state file referenced by two chats: loading the first must fail,
+        // delete the corrupt state file, drop BOTH on-disk entries referencing it, and GC their orphaned parts.
+        const std::string dir7 = dir + "-corrupt-shared";
+        ConversationStore st2;
+        st2.set_row_cells(4);
+        CHECK(st2.open(dir7, id, 1ull << 30, err));
+        std::vector<int32_t> lb = a;
+        for (size_t i = 300; i < lb.size(); ++i) lb[i] = 70000 + (int32_t) i;
+        SavedConversation ra = chat(a, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
+        SavedConversation rb = chat(lb, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
+        ra.checkpoints[0].state_a.assign(65536, 0x33);   // distinct small size so the shared root file is uniquely identifiable
+        copy_state_bytes(rb.checkpoints[0], ra.checkpoints[0]);
+        CHECK(st2.put(SavedConversation(ra), 1ull << 30));
+        CHECK(st2.put(SavedConversation(rb), 1ull << 30));
+        st2.flush();
+        CHECK(st2.stats().files == 2 && state_files(dir7) == 3);
+
+        std::vector<basalt::platform::DirFile> files7;
+        CHECK(basalt::platform::list_files(dir7, files7));
+        std::string root_file;
+        uint64_t root_bytes = std::numeric_limits<uint64_t>::max();
+        for (const auto& f : files7) {
+            if (f.name.size() > 18 && f.name[17] == 's' && f.bytes < root_bytes) {
+                root_file = dir7 + "/" + f.name;
+                root_bytes = f.bytes;
+            }
+        }
+        CHECK(!root_file.empty() && root_bytes > 8192 && root_bytes < (1u << 20));
+        {
+            std::FILE* fp = basalt::platform::open_file_utf8(root_file, "r+b");
+            CHECK(fp != nullptr);
+            if (fp) {
+                CHECK(basalt::platform::fseek64(fp, (int64_t) root_bytes - 4096, SEEK_SET) == 0);
+                const int c = std::fgetc(fp);
+                CHECK(c != EOF);
+                CHECK(basalt::platform::fseek64(fp, (int64_t) root_bytes - 4096, SEEK_SET) == 0);
+                CHECK(std::fputc(c ^ 0x5a, fp) != EOF);
+                std::fclose(fp);
+            }
+        }
+        std::vector<int32_t> qa(a.begin(), a.begin() + 250);
+        qa.push_back(-9);
+        const auto mra = st2.best(qa.data(), qa.size(), {}, true);
+        CHECK(mra.tokens == 200);
+        SavedConversation dummy;
+        CHECK(!st2.load(mra, dummy, err));
+        CHECK(st2.stats().files == 0 && state_files(dir7) == 0);
+        std::vector<int32_t> qb(lb.begin(), lb.begin() + 250);
+        qb.push_back(-9);
+        CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
+        remove_dir(dir7);
     }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
