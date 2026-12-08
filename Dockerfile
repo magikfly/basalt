@@ -61,10 +61,16 @@ RUN set -eu; \
       echo "no BASALT_BUILD_ID - version left as upstream defines it"; \
       : > /tmp/build_id; \
     elif cp CMakeLists.txt /tmp/CMakeLists.orig && \
+      awk -v id="${BASALT_BUILD_ID}" 'index($0,"BASALT_VERSION") && index($0,"@PROJECT_VERSION@") { gsub(/@PROJECT_VERSION@/, id) } { print }' \
+        /tmp/CMakeLists.orig > CMakeLists.txt && \
+      ! cmp -s /tmp/CMakeLists.orig CMakeLists.txt; then \
+      echo "stamped BASALT_VERSION=${BASALT_BUILD_ID} (generated version header)"; \
+      printf '%s' "${BASALT_BUILD_ID}" > /tmp/build_id; \
+    elif cp /tmp/CMakeLists.orig CMakeLists.txt && \
       sed 's/BASALT_VERSION="${PROJECT_VERSION}"/BASALT_VERSION="'"${BASALT_BUILD_ID}"'"/' \
         /tmp/CMakeLists.orig > CMakeLists.txt && \
       ! cmp -s /tmp/CMakeLists.orig CMakeLists.txt; then \
-      echo "stamped BASALT_VERSION=${BASALT_BUILD_ID}"; \
+      echo "stamped BASALT_VERSION=${BASALT_BUILD_ID} (legacy define)"; \
       printf '%s' "${BASALT_BUILD_ID}" > /tmp/build_id; \
     else \
       cp /tmp/CMakeLists.orig CMakeLists.txt; \
@@ -74,10 +80,18 @@ RUN set -eu; \
 
 # arch 120 (Blackwell) is the only architecture Basalt builds for; CMakeLists.txt
 # hard-fails on anything else. Compiling needs no GPU.
+# Which models get compiled in. Required since upstream added
+# cmake/models.cmake: a configure that leaves BASALT_MODELS out stops with a
+# FATAL_ERROR. "all" follows BASALT_BUILTIN_MODELS, which is what every
+# image published before that change already contained, so adopting it drops
+# nothing. Narrow it to a semicolon list of architecture ids to cut build time
+# on a host that serves one model.
+ARG BASALT_MODELS=all
 RUN cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_TESTING=OFF \
       -DCMAKE_CUDA_ARCHITECTURES=120 \
+      -DBASALT_MODELS="${BASALT_MODELS}" \
     && cmake --build build -j"$(nproc)"
 
 # Collect the shipped binaries. Located by name rather than by a hardcoded build
