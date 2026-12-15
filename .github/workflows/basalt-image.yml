@@ -139,6 +139,20 @@ jobs:
           fi
 
           git commit --no-edit --no-verify || true
+          # cmake/requirements.cmake reads the oldest CUDA a build accepts out of
+          # upstream's .github/workflows/release.yml, and the .github pin above
+          # deliberately keeps .github/ at this fork's copies - where there is no
+          # release.yml. So the merged tree cannot answer that question by itself and
+          # the configure would stop. Take the value off the upstream commit being
+          # built and hand it to the build; the Dockerfile writes it into the build
+          # container only. Nothing here is pushed to GitHub.
+          CUDA_MIN="$(git show "$SHA:.github/workflows/release.yml" 2>/dev/null \
+                       | sed -n 's/^  CUDA_VERSION: "\([0-9][0-9.]*\)".*/\1/p' | head -1)"
+          if [ -z "$CUDA_MIN" ]; then
+            echo "::warning::upstream release.yml names no CUDA_VERSION; using 13.0"
+            CUDA_MIN=13.0
+          fi
+          echo "cuda_min=$CUDA_MIN" >> "$GITHUB_OUTPUT"
 
           # Everything that changes an image's bytes besides the upstream source:
           # the container recipe, what the build context excludes, the target
@@ -213,6 +227,7 @@ jobs:
             UPSTREAM_SHA=${{ steps.upstream.outputs.sha }}
             CI_RUN=${{ github.run_id }}
             CI_BUILDTIME=${{ steps.upstream.outputs.built }}
+            CUDA_MIN=${{ steps.upstream.outputs.cuda_min }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.base.name=nvidia/cuda:13.2.1-runtime-ubuntu24.04

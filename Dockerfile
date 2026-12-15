@@ -5,8 +5,12 @@
 # carries only the CUDA runtime libraries plus the Python server.
 #
 # Built by .github/workflows/basalt-image.yml and published to
-# ghcr.io/magikfly/basalt. This file is a fork-local addition; upstream
-# jesdga95/basalt ships no container definition.
+# ghcr.io/magikfly/basalt. Upstream jesdga95/basalt added its own container
+# definition on 2026-11-08; this file stays separate because it must compile in
+# the same path the runtime serves from (BASALT_SOURCE_DIR below), stamp the
+# engine build id, and take the config and the model pack as mounts. Upstream's
+# Dockerfile is the reference for what a runtime image needs, and drifting from it
+# quietly is what broke the nightly build on 2026-12-15.
 #
 # Three upstream facts this file depends on:
 #   - src/program/generate.cpp hardcodes BASALT_SOURCE_DIR (the CMake source
@@ -31,16 +35,42 @@ ARG CUDA_RUNTIME=nvidia/cuda:13.2.1-runtime-ubuntu24.04
 # ---------------------------------------------------------------- build stage
 FROM ${CUDA_DEVEL} AS build
 
+# python3 because uv builds the server's venv on it (UV_PYTHON in the build
+# below): .venv/bin/python ends up a symlink to /usr/bin/python3, so the runtime
+# stage has to carry that interpreter at the same path. Both stages are
+# Ubuntu 24.04, so their pythons are the same version.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
       cmake \
       ninja-build \
       git \
+      python3 \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
 COPY . .
+
+# ------------------------------------------------------- CUDA minimum stub
+# cmake/requirements.cmake reads the oldest CUDA a build accepts from
+# .github/workflows/release.yml's CUDA_VERSION and stops the configure when that
+# file names none. basalt-image.yml pins .github/ to this fork's own copies so no
+# upstream-authored workflow can ever run here holding packages:write, and this
+# fork carries no release.yml - so the merged build tree has no CUDA minimum to
+# read and every configure would die with "release.yml names no CUDA_VERSION".
+# Write the single line that check reads, from the value CI took off the upstream
+# commit being built. It exists only inside this build container; nothing here is
+# pushed to GitHub. The 13.0 fallback covers a plain `docker build .` of this fork.
+ARG CUDA_MIN=13.0
+RUN set -eu; \
+    if [ -f .github/workflows/release.yml ]; then \
+      echo "release.yml present: leaving the CUDA minimum as the tree sets it"; \
+    else \
+      mkdir -p .github/workflows; \
+      printf 'name: cuda-minimum\nenv:\n  CUDA_VERSION: "%s"\n' "${CUDA_MIN}" \
+        > .github/workflows/release.yml; \
+      echo "wrote .github/workflows/release.yml with CUDA_VERSION ${CUDA_MIN}"; \
+    fi
 
 # --------------------------------------------------------------- build stamp
 # BASALT_VERSION comes from CMakeLists.txt's project() version. The engine prints
@@ -87,23 +117,39 @@ RUN set -eu; \
 # nothing. Narrow it to a semicolon list of architecture ids to cut build time
 # on a host that serves one model.
 ARG BASALT_MODELS=all
+# The build also makes the server's Python environment: cmake/python_env.cmake
+# registers `uv sync --locked` as an ALL target, which creates /opt/basalt/.venv
+# from pyproject.toml and uv.lock - the only Python pin list upstream maintains.
+# UV_PYTHON pins that venv to the image's own interpreter: a Python uv downloaded
+# for itself would sit under the builder's home, never reach the runtime stage,
+# and leave .venv/bin/python dangling. uv itself is fetched by that cmake file
+# (pinned release, SHA256-checked) when it is not already on PATH.
 RUN cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_TESTING=OFF \
       -DCMAKE_CUDA_ARCHITECTURES=120 \
       -DBASALT_MODELS="${BASALT_MODELS}" \
-    && cmake --build build -j"$(nproc)"
+    && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+       cmake --build build -j"$(nproc)"
 
-# Collect the shipped binaries. Located by name rather than by a hardcoded build
-# path so a change to RUNTIME_OUTPUT_DIRECTORY upstream fails this step loudly
-# instead of quietly producing an image missing its encoder.
+# Collect what the build shipped. cmake/platform.cmake's basalt_ship_to_bin() is
+# the one place that decides which program lands in the source tree's bin/, so
+# bin/ is itself the manifest: copy the directory. The previous hardcoded name
+# list turned any upstream rename into a red build - basalt-probe is gone in the
+# 0.7.x line and basalt-device arrived, neither visible from this file.
+#
+# Two names stay required, not optional: the engine, and the encoder
+# serve/engine/modelfile.py looks for beside it. The venv is required too, since
+# `basalt serve` cannot start without it.
 RUN set -eux; \
-    mkdir -p /artifacts/bin; \
-    for b in basalt basalt-bench basalt-probe basalt-vision; do \
-      src="$(find /opt/basalt -type f -name "$b" -perm -u+x -printf '%s\t%p\n' | sort -rn | head -1 | cut -f2-)"; \
-      test -n "$src" || { echo "MISSING: $b was not produced by the build"; exit 1; }; \
-      cp -a "$src" /artifacts/bin/; \
+    for b in basalt basalt-vision; do \
+      test -x "/opt/basalt/bin/$b" \
+        || { echo "MISSING: bin/$b was not produced by the build"; exit 1; }; \
     done; \
+    test -x /opt/basalt/.venv/bin/python \
+      || { echo "MISSING: no .venv; cmake/python_env.cmake did not run"; exit 1; }; \
+    mkdir -p /artifacts; \
+    cp -a /opt/basalt/bin /artifacts/bin; \
     ls -l /artifacts/bin
 
 # Proof the stamp survived compilation. Without it the Build field would report
@@ -121,22 +167,40 @@ RUN set -eu; \
 # ------------------------------------------------------------- runtime stage
 FROM ${CUDA_RUNTIME} AS runtime
 
+# python3 is what the copied venv's bin/python points at. No pip and no venv
+# module: the environment arrives complete from the build stage, and a uv-made
+# venv ships neither.
+#
+# The four FFmpeg libraries are dlopened for video input (src/vision/ffmpeg_api.cpp
+# loads avutil, avcodec and swscale as companions of avformat), so they appear in
+# no binary's ldd output and nothing here can prove they work. Upstream's runtime
+# stage names these same Ubuntu 24.04 packages; without them the engine serves
+# text and images and refuses video.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 \
-      python3-venv \
-      python3-pip \
       ca-certificates \
+      libavcodec60 \
+      libavformat60 \
+      libavutil58 \
+      libswscale7 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
 
 # The venv lives at /opt/basalt/.venv on purpose: src/platform/system.cpp looks
 # for <src_dir>/.venv/bin/python, so `basalt serve` finds the interpreter with no
-# --python flag at all.
-COPY requirements.txt ./
-RUN python3 -m venv /opt/basalt/.venv \
-    && /opt/basalt/.venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/basalt/.venv/bin/pip install --no-cache-dir -r requirements.txt
+# --python flag at all. Both stages use this exact top directory because the
+# venv's own scripts name it absolutely.
+#
+# It is made in the build stage by cmake/python_env.cmake from pyproject.toml and
+# uv.lock, the only Python pin list upstream maintains. This stage used to
+# pip-install a requirements.txt that upstream has since deleted, which is what
+# failed the 2026-12-15 nightly build. Both pin files travel with the image so the
+# environment stays auditable and rebuildable by hand.
+COPY --from=build /opt/basalt/.venv /opt/basalt/.venv
+COPY --from=build /opt/basalt/pyproject.toml \
+                  /opt/basalt/uv.lock \
+                  /opt/basalt/
 
 # serve/ adds its own parent and a sibling tools/ dir to sys.path, so the
 # repo-root layout has to be preserved.
@@ -152,7 +216,10 @@ RUN set -eux; \
     test -x bin/basalt-vision; \
     unresolved="$(ldd bin/basalt bin/basalt-vision | awk '/not found/ {print}')"; \
     test -z "$unresolved" || { echo "unresolved libraries in the runtime image:"; echo "$unresolved"; exit 1; }; \
-    .venv/bin/python -c "import serve.server, serve.frontend; print('server imports ok')"
+    test -f pyproject.toml; \
+    test -f uv.lock; \
+    .venv/bin/python -c "import serve.server, serve.frontend; print('server imports ok')"; \
+    .venv/bin/python -c "import importlib.metadata as m; n = len(list(m.distributions())); print(n, 'distributions in the venv'); exit(0 if n else 1)"
 
 # Provenance record beside the engine binary. serve/engine/process.py reads
 # bin/BUILD.json for the version at startup - the engine's own INFO line wins, so
