@@ -29,11 +29,27 @@
 # existing, the runtime image resolving every library the engine links, and the
 # Python server importing from the copied tree.
 
-ARG CUDA_DEVEL=nvidia/cuda:13.2.1-devel-ubuntu24.04
-ARG CUDA_RUNTIME=nvidia/cuda:13.2.1-runtime-ubuntu24.04
+# CUDA the image is built on and runs on: one line, used by both FROM lines,
+# which is the pattern upstream uses itself (its ARG CUDA_TAG). Upstream CI
+# compiles and tests against 13.0.2 - release.yml CUDA_VERSION, the value
+# cmake/requirements.cmake takes as the floor - while the container upstream
+# ships is 13.4.3. The 13.2.1 named here until 2026-12-15 was covered by
+# neither, which is the position worth leaving.
+#
+# Not a cosmetic bump: the engine links cuBLAS from the RUNTIME image, so this
+# version decides which library the decoder actually runs on. That is why a
+# base change goes in its own commit rather than riding along with a nightly,
+# and why the host driver matters: upstream asks for the R580 branch or newer,
+# this box runs 620.70.06 (CUDA UMD 13.5) on an RTX PRO 5000 Blackwell.
+#
+# basalt-image.yml carries the same version in its env block and passes it
+# here AND into the org.opencontainers.image.base.name label, so the recipe
+# and the provenance label cannot disagree again. The value below is the
+# fallback for a plain docker build of this fork.
+ARG CUDA_TAG=13.4.3
 
 # ---------------------------------------------------------------- build stage
-FROM ${CUDA_DEVEL} AS build
+FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS build
 
 # python3 because uv builds the server's venv on it (UV_PYTHON in the build
 # below): .venv/bin/python ends up a symlink to /usr/bin/python3, so the runtime
@@ -165,7 +181,7 @@ RUN set -eu; \
     echo "verified: bin/basalt reports version $id"
 
 # ------------------------------------------------------------- runtime stage
-FROM ${CUDA_RUNTIME} AS runtime
+FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04 AS runtime
 
 # python3 is what the copied venv's bin/python points at. No pip and no venv
 # module: the environment arrives complete from the build stage, and a uv-made

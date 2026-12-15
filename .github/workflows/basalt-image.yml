@@ -74,6 +74,11 @@ env:
   UPSTREAM_REPO: jesdga95/basalt
   IMAGE: ghcr.io/magikfly/basalt
   CUDA_ARCH: "120"
+  # The CUDA base image, one place. Fed to the build as CUDA_TAG and stamped
+  # into org.opencontainers.image.base.name below. This file is part of the
+  # build-input hash, so changing the version forces a rebuild instead of a
+  # skip. Keep it equal to the Dockerfile ARG CUDA_TAG fallback.
+  CUDA_TAG: '13.4.3'
   # Paths this fork owns. The merged build tree always carries this fork's
   # copy of them, never a hybrid with upstream's same-named files.
   FORK_PATHS: .github Dockerfile .dockerignore
@@ -228,9 +233,10 @@ jobs:
             CI_RUN=${{ github.run_id }}
             CI_BUILDTIME=${{ steps.upstream.outputs.built }}
             CUDA_MIN=${{ steps.upstream.outputs.cuda_min }}
+            CUDA_TAG=${{ env.CUDA_TAG }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.base.name=nvidia/cuda:13.2.1-runtime-ubuntu24.04
+            org.opencontainers.image.base.name=nvidia/cuda:${{ env.CUDA_TAG }}-runtime-ubuntu24.04
             ai.basalt.upstream-commit=${{ steps.upstream.outputs.sha }}
             ai.basalt.cuda-arch=${{ env.CUDA_ARCH }}
             ai.basalt.tree-hash=${{ steps.upstream.outputs.tree_hash }}
