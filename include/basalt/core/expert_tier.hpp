@@ -81,6 +81,10 @@ struct ExpertTierSpec {
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
+    std::vector<int> peer_reserves_mib;
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
@@ -327,6 +331,8 @@ public:
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
+    const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -352,6 +358,8 @@ public:
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// Releases any temporary peer-side prompt reduction buffers across all second cards.
+    void release_peer_reduce();
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
     /// card computes beside its own experts' `peer_rows`, against the main card's `main_rows` and bus bytes `main_bytes`, at
     /// the layer's prices (prefill::peer_take). In a ringed chunk of `tokens` rows the main card's link reads ahead while

@@ -186,7 +186,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         std::vector<uint64_t> base_res(eff_room.size(), 0);
         std::vector<uint64_t> fetch_res(eff_room.size(), 0);
         for (size_t c = 0; c < eff_room.size(); ++c) {
-            base_res[c] = ((uint64_t) s_.peer_reserve_mib << 20) + peer_prefill_keep(peer_init_room_[c]);
+            base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
             fetch_res[c] = base_res[c] + fetch_need;
         }
         int n = core::policy::compact_peer_slots(blocks_, ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_);
@@ -619,7 +619,11 @@ model::PeerSpec ExpertTier::peer_spec() const {
         for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peers_[c]->room());
         prefill_keep = peer_prefill_keep(min_room);
     }
-    s.reserve = ((uint64_t) s_.peer_reserve_mib << 20) + prefill_keep;
+    s.reserve = ((uint64_t) std::max(s_.peer_reserve_mib, 0) << 20) + prefill_keep;
+    if (!s_.peer_reserves_mib.empty()) {
+        s.reserves.reserve(peers_.size());
+        for (size_t c = 0; c < peers_.size(); ++c) s.reserves.push_back(((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep);
+    }
     s.main_holds_all = main_homes_ >= n_expert_;
     return s;
 }
@@ -647,9 +651,18 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     if (rates_.empty()) return 0;
     const prefill::ShareRates& r = rates_[(size_t) layer];
     const double lead = r.sm_hz0 > 0 ? (double) tokens * pre_route_cycles / r.sm_hz0 : 0;
+    const double in_row = (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd));
+    const double out_row = 4.0 * (double) s_.n_embd;
+    const double act_bytes = tokens > 0 ? (double) tokens * in_row : -1.0;
+    const prefill::PeerShare* sh = share_for(layer);
+    const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) s_.layers[(size_t) layer].blob_bytes,
-                              (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd)),
-                              4.0 * (double) s_.n_embd, lead);
+                              in_row, out_row, lead, -1.0, act_bytes, out_cap);
+}
+
+void ExpertTier::release_peer_reduce() {
+    for (auto& sh : shares_)
+        if (sh) sh->release_reduce();
 }
 
 // Second card `card`'s prompt share takes its buffers before the card's slots are sized, and the prices of its layers.
