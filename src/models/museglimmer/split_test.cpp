@@ -508,11 +508,19 @@ int main() {
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
         check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
-              "only the excess of both FP16 planes is reserved at 256K");
-        // Split inference never expands prompt KV, even when the global layers have a long context.
+              "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
+                const auto workspace = [&](int64_t context) { return attach_bytes(ps, context, kv, 4, false); };
+                const auto base = workspace(106496);
+                check(workspace(262144) == base && workspace(1048576) == base,
+                      "single-card device KV stages inside the projection buffers at every context");
+            }
+            check(attach_bytes(ps, 262144, KvType::I8, 1, false, kRows, true, 0) ==
+                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (168ull << 20),
+                  "host INT8 still fits both decode slots in the prompt planes");
             const auto staging = [&](int sessions, int buffers) {
                 return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -
                        attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, 0);
@@ -533,7 +541,7 @@ int main() {
                 plan_split_memory(ask, ps, 262144, kv, plan);
                 const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
-                      "split workspace excludes the single-device prompt planes at 256K");
+                      "split workspace also stays bounded at 256K");
             }
 
             // Hold the layer cut fixed. Losing even one byte of the wider fit on either side
@@ -685,6 +693,62 @@ int main() {
         const double rel = r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
         const std::string msg = "wide-K (19968) CPU PAIR1 chunked SIMD matches f64 reference (rel=" + std::to_string(rel) + ")";
         check(rel < 5e-4, msg.c_str());
+    }
+    // Hybrid host-VMM floor: exact endpoints at 0/partial/full residency and 16-slot --kv-pool full budget check.
+    {
+        Pack mp;
+        mp.geo.n_layers = 52;
+        mp.geo.n_embd = 3072;
+        mp.geo.n_head = 24;
+        mp.geo.n_kv = 4;
+        mp.geo.hd = 128;
+        mp.geo.n_vocab = 200000;
+        mp.geo.window = 512;
+        mp.geo.swa.assign(52, true);
+        int globals = 0;
+        for (int l = 3; l < 52; l += 4) { mp.geo.swa[(size_t) l] = false; ++globals; }
+        mp.geo.draft.layers = 4;
+        mp.geo.draft.n_kv = 4;
+        mp.geo.draft.hd = 128;
+        mp.geo.draft.block = kRows;
+
+        const uint64_t gran = 2 * kMiB;
+        const int64_t ctx = 100003;
+        const int sessions = 16;
+        const int rows = 16;
+        const KvType kv = KvType::F16;
+        const auto s_dev = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, false);
+        const auto s_host = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true);
+        const auto s_0 = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, 0);
+        const auto s_all = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, globals);
+        bool endpoints_ok = true;
+        for (int64_t q : {int64_t(0), int64_t(1), int64_t(127), int64_t(511), int64_t(512), int64_t(2049), ctx}) {
+            endpoints_ok &= s_0.plan.conv(q) == s_host.plan.conv(q);
+            endpoints_ok &= s_all.plan.conv(q) == s_dev.plan.conv(q);
+        }
+        check(endpoints_ok, "hybrid kv_floor_shape matches host (0) and device (all) at every q");
+
+        const auto s_8 = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, 8);
+        const uint64_t host_c = s_host.plan.conv(ctx);
+        const uint64_t delta8 = s_8.plan.conv(ctx) - host_c;
+        const uint64_t one_conv = 1 * kGiB;
+        const uint64_t free_after_host = 512 * kMiB + (uint64_t) sessions * delta8;
+        const uint64_t free_b = one_conv + free_after_host;
+        std::vector<uint8_t> map;
+        basalt::core::KvFloorShape fs = s_host;
+        std::vector<basalt::core::KvFloorShape> fss = {fs};
+        uint64_t extra = 0;
+        std::string err;
+        const int kept = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, sessions, free_b, one_conv,
+                                                /*kv_floor=*/-1, /*kv_host_vmm=*/true, /*kv_host_vmm_auto=*/true,
+                                                map, fs, fss, extra, err);
+        const uint64_t mixed_c = fs.plan.conv(ctx);
+        const uint64_t actual_room = free_after_host + host_c;
+        const uint64_t full_need = (uint64_t) sessions * mixed_c;
+        check(err.empty() && kept > 0 && kept < globals && full_need <= actual_room,
+              "hybrid auto 16-slot --kv-pool full never double-credits first slot pages");
+        std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
+                    (unsigned long long) full_need, (unsigned long long) actual_room);
     }
     return fail ? 1 : 0;
 }
