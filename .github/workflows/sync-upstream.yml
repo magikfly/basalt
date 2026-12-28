@@ -1,0 +1,287 @@
+name: sync-upstream
+
+# Keeps fork main EXACTLY equal to the LATEST UPSTREAM RELEASE, with this fork's
+# own files laid over it: main's tree becomes the release's tree and main's
+# history becomes that release plus one commit. Nothing else.
+#
+# WHY RELEASES AND NOT main. Upstream main moves dozens of commits a day and
+# none of them is promised to run: the 2026-12-27 nightly (upstream
+# 2ce8e1e6a481) segfaults at engine start on this box, and it reached the
+# running container because HEAD-tracking shipped every unreleased commit the
+# same night it landed. A release tag is the upstream author's own statement
+# that a tree is meant to be run, and the cadence is frequent enough (12
+# releases in the last month) that waiting costs days, not weeks.
+#
+# WHY A REALIGN AND NOT A MERGE. Merging a release tag into a main that has
+# already taken hundreds of unreleased commits only ADDS the tag: main keeps
+# every commit the release does not contain, which is precisely the population
+# that broke this box. Realigning replaces main with the release, so the Code
+# tab shows what upstream actually shipped.
+#
+# WHAT THE REWRITE COSTS, and the handle that makes it recoverable. main's
+# previous tip is force-pushed away, so the job tags it sync-archive/<sha12>
+# and pushes that tag BEFORE moving main. Nothing this fork authored is at risk:
+# all 15 of its non-merge commits touch only .github, Dockerfile and
+# .dockerignore - the pinned paths, restored from the outgoing tip - and those
+# 15 are the entire set of commits on main that upstream does not have (verified
+# 2026-12-28 with rev-list --no-merges origin/main ^upstream/main, each commit
+# diffed against the pinned path set).
+#
+# The push is --force-with-lease against the exact tip this job checked out, so
+# a main that moved during the run fails the push instead of clobbering it.
+#
+#   20:30 local   host trigger      dispatch this workflow (Unraid User Script
+#                                   'basalt fork sync'; GitHub's own cron here
+#                                   has gone dead for days at a time and is kept
+#                                   only as a redundant second path)
+#   19:30 UTC     this workflow     upstream release tag -> fork main
+#   next          basalt-image.yml  the same tag -> build -> publish :latest
+#   04:00 CET     Watchtower        :latest -> the running container
+#
+# The upstream target is the latest GitHub release (releases/latest, which
+# excludes drafts and prereleases), with the newest strict vX.Y.Z tag as
+# fallback. workflow_dispatch takes an optional ref input so a human can still
+# realign onto an arbitrary tag: gh workflow run sync-upstream.yml -f ref=<tag>
+#
+# Why own this in a workflow at all, when basalt-image.yml resolves and fetches
+# the same tag on its own and so never needs main:
+#   - the fork's Code tab becomes the release the shipped image was built from,
+#     so a line quoted in a bug report exists on GitHub, and it is the line
+#     upstream shipped rather than one of their unreleased follow-ups;
+#   - the immutable upstream-<sha> image tags then name commits reachable from
+#     this fork's main;
+#   - a release this fork cannot lay out cleanly surfaces in a workflow whose
+#     only job is this, with the offending paths in its log, instead of halfway
+#     through an image build.
+#
+# A stalled sync costs provenance, not updates: the image build does not depend
+# on main, so the box keeps receiving images while main sits.
+#
+# The new tree never carries upstream's workflow files - .github/ is restored
+# from the outgoing tip, file for file, which is also what keeps the push legal.
+# Two load-bearing reasons:
+#   - the change this push represents then touches nothing under
+#     .github/workflows/, so it needs no workflows scope and this job runs on
+#     contents:write alone. An Actions token pushing a workflow file is refused
+#     by GitHub without that scope, so this is not cosmetic: without it the push
+#     simply fails, which is the 401 that killed run 40124500923;
+#   - no upstream-authored workflow can ever run in this repo holding a token
+#     with packages:write on ghcr.io/magikfly/basalt. Upstream's ci.yml and
+#     pages.yml stay in the tree (deleting them would turn every future upstream
+#     edit of them into a conflict) but both are disabled in this repo's Actions
+#     settings, so they are inert and cost no runner minutes. Re-enabling either
+#     is a deliberate act: gh workflow enable ci -R magikfly/basalt
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag to realign onto (default: the latest release)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Lay out and report the new main, push nothing"
+        type: boolean
+        default: false
+  schedule:
+    # 18:30 UTC, redundant with the host trigger. Deliberately nowhere near the
+    # build it feeds: GitHub delivers schedule events to this account hours late
+    # (measured 2h17m..4h59m on 2026-10-21..27, 11h40m..13h20m on 2026-12-15,
+    # and nothing delivered at all on 2026-12-21..23), so a cron chosen for a
+    # tidy local hour has no margin. Worst observed lag still puts this run
+    # ahead of the 04:00 Europe/Amsterdam Watchtower poll. The image build is
+    # chained via workflow_run, so it follows within about a minute of this one
+    # finishing instead of racing its own cron.
+    - cron: "30 18 * * *"
+
+permissions:
+  contents: write    # sole automated writer of fork main
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: jesdga95/basalt
+  # Paths this fork owns and keeps, whatever upstream does to same-named files.
+  FORK_PATHS: .github Dockerfile .dockerignore
+
+jobs:
+  sync:
+    name: Realign fork main onto the latest upstream release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false   # the push below supplies its own credential
+
+      - name: Resolve the upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ref }}"
+          HOW="workflow input"
+          if [ -z "$REF" ]; then
+            HOW="GitHub releases/latest"
+            REF="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                     -H "Accept: application/vnd.github+json" \
+                     "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" 2>/dev/null \
+                   | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)"
+          fi
+          if [ -z "$REF" ]; then
+            # the API is rate-limited and can answer 403 from a shared runner
+            # IP; the tag list cannot. Strict vX.Y.Z only, so a prerelease
+            # suffix (v0.12.0-rc1) never outranks the release it precedes.
+            HOW="newest vX.Y.Z tag (releases API gave nothing)"
+            REF="$(git ls-remote --tags --refs "https://github.com/${UPSTREAM_REPO}.git" 'v*' 2>/dev/null \
+                   | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                   | sort -V | tail -1 || true)"
+          fi
+          if [ -z "$REF" ]; then
+            echo "::error::no upstream release could be resolved (releases API and tag list both empty); main is untouched"
+            exit 1
+          fi
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+          echo "how=$HOW" >> "$GITHUB_OUTPUT"
+          echo "upstream release to sync: $REF ($HOW)"
+
+      - name: "Lay out the new main: the release plus this fork's files"
+        id: realign
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name  "basalt-sync[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          OURS="$(git rev-parse HEAD)"
+          TAG="${{ steps.release.outputs.tag }}"
+          echo "before=$OURS"              >> "$GITHUB_OUTPUT"
+          echo "before_short=${OURS:0:12}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"                  >> "$GITHUB_OUTPUT"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          # The release tag, and only the tag: --no-tags keeps upstream's tag
+          # namespace out of this repo, where a stray v* tag would confuse the
+          # next resolution. The second form is for a ref input naming a branch.
+          git fetch --no-tags upstream "refs/tags/${TAG}" 2>/dev/null \
+            || git fetch --no-tags upstream "${TAG}"
+          SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          echo "sha=$SHA"          >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:12}" >> "$GITHUB_OUTPUT"
+          # Reporting only: the commits on the outgoing main that are not in this
+          # release - the unreleased upstream work a merge would have kept, plus
+          # this fork's own commits, which all live under the pinned paths.
+          echo "dropped=$(git rev-list --count "$SHA..$OURS")" >> "$GITHUB_OUTPUT"
+
+          # The release tree, wholesale. Detaching HEAD is fine: the push step
+          # pushes HEAD, not a local branch name.
+          git reset --hard "$SHA"
+
+          # Fork-owned paths win outright, restored from the outgoing tip. rm
+          # first, then checkout: `git checkout <c> -- <dir>` only writes paths
+          # that exist in <c>, so a file the release carries and this fork does
+          # not (an upstream workflow, say) would otherwise survive into the tree.
+          for p in ${FORK_PATHS}; do
+            rm -rf "$p"
+            git checkout "$OURS" -- "$p"
+          done
+          git add -A
+          # If laying the fork's files over the release changes nothing, there is
+          # no commit; the comparisons below report that as a no-op.
+          git commit --no-edit --no-verify \
+            -m "Realign main onto upstream ${TAG} (${SHA}) plus this fork's files" || true
+
+          NEW="$(git rev-parse HEAD)"
+          echo "after=$NEW" >> "$GITHUB_OUTPUT"
+
+          # The safety argument, same as the merge version of this job: the pin
+          # must leave every workflow file byte-identical to the outgoing main,
+          # so the change this push represents needs no `workflows` scope. If it
+          # trips, refuse to push rather than fail with main half-moved.
+          if touched="$(git diff --name-only "$OURS" HEAD | grep '^\.github/workflows/' || true)"; [ -n "$touched" ]; then
+            echo "::error::.github pin failed; the new tree changes workflow files against the outgoing main, which this job's token may not push. main is untouched."
+            echo "$touched"
+            exit 1
+          fi
+
+          # Undo handle, named after the tip it preserves so successive releases
+          # never overwrite each other's archives. Pushed before main moves.
+          git tag "sync-archive/${OURS:0:12}" "$OURS"
+          echo "archive_tag=sync-archive/${OURS:0:12}" >> "$GITHUB_OUTPUT"
+
+          if [ "$NEW" = "$OURS" ]; then
+            echo "push=false"    >> "$GITHUB_OUTPUT"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "main already sits on upstream ${TAG} with this fork's files; nothing to do"
+            exit 0
+          fi
+          if [ "$(git rev-parse "$OURS^{tree}")" = "$(git rev-parse "$NEW^{tree}")" ] \
+             && git merge-base --is-ancestor "$SHA" "$OURS"; then
+            # Same content, different history shape only. Rewriting history to
+            # change nothing is all cost and no gain.
+            echo "push=false"    >> "$GITHUB_OUTPUT"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "main's tree already equals ${TAG} plus this fork's files; history left alone"
+            exit 0
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "push=false"   >> "$GITHUB_OUTPUT"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "DRY RUN: would tag ${OURS:0:12} as sync-archive/${OURS:0:12} and force-push main to ${NEW:0:12}"
+            exit 0
+          fi
+          echo "push=true"    >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "new main ${NEW:0:12} = upstream ${TAG} (${SHA:0:12}) + this fork's files"
+          git --no-pager log --oneline -2
+
+      - name: Push the archive tag, then main
+        if: steps.realign.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # a credential helper, so the token appears in neither a URL nor a log
+          gh auth setup-git
+          ORIGIN="https://github.com/${{ github.repository }}.git"
+          BR="${{ github.head_ref || github.ref_name }}"
+          # The archive goes up FIRST. Once main moves, the outgoing tip is
+          # reachable by no ref, and GitHub's collection of unreachable objects
+          # is not something to race. An existing archive tag (a re-run over the
+          # same outgoing tip) is already correct, so do not force over it.
+          git push "$ORIGIN" "refs/tags/${{ steps.realign.outputs.archive_tag }}"
+          # Force, because the history is being replaced, but only against the
+          # exact tip this job checked out: if main moved during the run, this
+          # fails instead of clobbering whatever landed in between.
+          git push --force-with-lease="refs/heads/${BR}:${{ steps.realign.outputs.before }}" \
+            "$ORIGIN" "HEAD:refs/heads/${BR}"
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "## basalt fork sync"
+            echo ""
+            echo "- upstream release: \`${{ steps.release.outputs.tag }}\` at \`${{ steps.realign.outputs.short }}\` (resolved from: ${{ steps.release.outputs.how }})"
+            echo "- outgoing main: \`${{ steps.realign.outputs.before_short }}\` - ${{ steps.realign.outputs.dropped }} of its commits are not in this release"
+            case "${{ steps.realign.outputs.push }}:${{ steps.realign.outputs.changed }}:${{ job.status }}" in
+              true:*)
+                echo "- fork main force-pushed. main is now \`${{ steps.realign.outputs.after }}\`: upstream release \`${{ steps.release.outputs.tag }}\` plus this fork's \`.github/\`, \`Dockerfile\` and \`.dockerignore\`."
+                echo "- previous tip preserved as tag \`${{ steps.realign.outputs.archive_tag }}\`; undo with \`git push -f origin ${{ steps.realign.outputs.archive_tag }}:refs/heads/main\`."
+                ;;
+              false:true:*)
+                echo "- **dry run** - nothing pushed. Would tag the outgoing main and force-push it onto this release."
+                ;;
+              false:false:success)
+                echo "- **no push** - main already sits on this release with this fork's files."
+                ;;
+              *)
+                echo "- **not pushed** - main is unchanged. The image build does not depend on this."
+                ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
