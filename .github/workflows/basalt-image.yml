@@ -1,39 +1,44 @@
 name: basalt-image
 
-# Daily: take jesdga95/basalt main, compile it for sm_120, publish it as
-# ghcr.io/magikfly/basalt:latest. This workflow stops at the registry - it never
-# touches a running container. Applying :latest is the host's own job (Unraid
-# User Script "basalt image refresh", 04:30 Europe/Amsterdam: pull, compare the
-# index digest, unload the llama-swap model, warm it, fail closed).
+# Builds the LATEST UPSTREAM RELEASE, not upstream main: fetch the release tag,
+# compile it for sm_120, publish it as ghcr.io/magikfly/basalt:latest plus a
+# tag per release. This workflow stops at the registry - it never touches a
+# running container. Applying :latest is the host's own job (Watchtower, 04:00
+# Europe/Amsterdam, which owns basalt-standalone since the 2026-12-18 owner
+# decision).
 #
-#   00:30 UTC  sync-upstream.yml   upstream main -> fork main
-#   01:15 UTC  this workflow       merge upstream -> build -> publish :latest
-#   03:30 UTC  host refresh        :latest -> the running container
+# WHY THE RELEASE TREE AND NOT FORK main. Upstream main runs hundreds of
+# commits ahead of the last release and none of them is promised to run: the
+# 2026-12-27 build of main (upstream 2ce8e1e6a481) segfaults at engine start on
+# the box that runs this registry. So the build tree is reset to the release
+# commit and this fork's pinned files are laid over it; whatever fork main
+# happens to carry beyond the release is not built.
+#
+#   20:30 local   host trigger      dispatch sync-upstream
+#   19:30 UTC     sync-upstream.yml the release tag -> fork main
+#   next          this workflow      the same tag -> build -> publish
+#   04:00 CET     Watchtower        :latest -> the running container
 #
 # A press of the button always builds: `force` defaults to true on dispatch. Only
-# the schedule may skip, and it skips only when BOTH the upstream commit and a
-# hash of this repo's build inputs already match what :latest carries. Hashing
-# the build inputs is the whole point of the gate - the earlier
-# skip-on-existing-tag version compared the commit alone, so a Dockerfile fix
-# shipped nothing at all, the silent-no-deploy failure mode already hit once on
-# the mnemory workflow. Skipping matters on a schedule for a second reason: if
-# :latest moved every night regardless of content, the 04:30 refresh would
-# cold-start a 122 GiB pack daily for nothing.
+# the chained and scheduled runs may skip, and they skip only when BOTH the
+# release commit and a hash of this repo's build inputs already match what
+# :latest carries. Hashing the build inputs is the whole point of the gate - the
+# earlier skip-on-existing-tag version compared the commit alone, so a Dockerfile
+# fix shipped nothing at all, the silent-no-deploy failure mode already hit once
+# on the mnemory workflow. Skipping matters for a second reason: if :latest moved
+# every night regardless of content, the 04:00 poll would cold-start a 122 GiB
+# pack daily for nothing.
 #
-# The merge is never pushed back to GitHub from here. That is the whole reason
-# this job can run with contents:read. Upstream edits .github/workflows/ci.yml,
-# and GitHub refuses any push from an Actions token that writes a workflow file
-# unless the `workflows` scope is granted; granting it would let an unreviewed
-# upstream commit install a workflow that holds packages:write on this registry.
-# Keeping fork main current is sync-upstream.yml's job, and it pins .github/ to
-# this fork's own copies for exactly that reason.
+# Nothing is pushed back to GitHub from here, which is why this job runs with
+# contents:read. Upstream edits .github/workflows/ci.yml, and GitHub refuses any
+# push from an Actions token that writes a workflow file unless the `workflows`
+# scope is granted; granting it would let an unreviewed upstream commit install
+# a workflow holding packages:write on this registry.
 #
-# Nothing is lost for provenance by not pushing from here: this fork owns
-# Dockerfile, .dockerignore and the two workflows, and upstream ships none of
-# them, so a published image is fully described by its upstream-<sha> tag plus
-# those files. The upstream commit also travels inside the image twice: as the
-# ai.basalt.upstream-commit label, and as the engine's own version string, which
-# the web UI shows under Hardware > Engine > Build.
+# Provenance: a published image is described by its upstream-<sha> tag, its
+# release tag, and this fork's Dockerfile/.dockerignore/workflows. The upstream
+# commit also travels inside the image twice: as the ai.basalt.upstream-commit
+# label, and as the engine's own version string (Hardware > Engine > Build).
 
 on:
   workflow_dispatch:
@@ -42,28 +47,25 @@ on:
         description: "Build even if :latest already matches this upstream commit and tree"
         type: boolean
         default: true
-  # Primary trigger. Fork main only ever moves when sync-upstream pushes it,
-  # so start the build when there is something to build rather than at a
-  # clock time GitHub has no obligation to honour: the old 01:15 UTC slot
-  # landed 05:45, 06:07 and 06:14 UTC on its only three scheduled runs and
-  # never once beat the host poll.
+      ref:
+        description: "Upstream tag to build (default: the latest release)"
+        type: string
+        default: ""
+  # Chain trigger: fork main only moves when sync-upstream pushes it, so build
+  # when there is something to build rather than at a clock time GitHub has no
+  # obligation to honour.
   workflow_run:
     workflows: ["sync-upstream"]
     types: [completed]
-  # Fallback, so a build is still owed if the chain breaks (sync disabled,
-  # parent renamed, workflow_run mis-typed). 20:15 UTC + an 18-30 min build
-  # is ~20:45 UTC; the worst lag observed on this account (+4h59m) puts it
-  # at ~01:15 UTC, against a host poll at 04:00 Europe/Amsterdam = 03:00 UTC
-  # (WATCHTOWER_SCHEDULE "0 0 4 * * *", measured 2026-10-27). The comment
-  # this replaces claimed a 04:30 refresh, which was 30 minutes of fiction.
-  # Keep this at least four hours in front of the poll; never tune it
-  # toward the poll, because the lag it must survive is GitHub-side and
-  # unbounded.
+  # Fallback only. Kept well clear of the 04:00 Europe/Amsterdam poll (03:00
+  # UTC): the worst lag observed on this account is +4h59m, which puts a 20:15
+  # UTC cron at ~01:15 UTC. Never tune it toward the poll - the lag is
+  # GitHub-side and unbounded.
   schedule:
     - cron: "15 20 * * *"
 
 permissions:
-  contents: read     # the tree is read and merged locally, never written back
+  contents: read     # the tree is assembled locally, never written back
   packages: write    # publish to ghcr.io/magikfly/basalt
 
 concurrency:
@@ -79,13 +81,13 @@ env:
   # build-input hash, so changing the version forces a rebuild instead of a
   # skip. Keep it equal to the Dockerfile ARG CUDA_TAG fallback.
   CUDA_TAG: '13.4.3'
-  # Paths this fork owns. The merged build tree always carries this fork's
-  # copy of them, never a hybrid with upstream's same-named files.
+  # Paths this fork owns. The build tree always carries this fork's copy of
+  # them, never upstream's same-named files.
   FORK_PATHS: .github Dockerfile .dockerignore
 
 jobs:
   image:
-    name: Merge upstream, build, publish
+    name: Build the upstream release, publish
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # A chained run is only meaningful if the sync actually landed: never
@@ -96,61 +98,90 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0              # the merge needs real history, not a shallow clone
+          fetch-depth: 0              # real history: the reset below needs the release commit's tree
           persist-credentials: false  # nothing in this job writes back to GitHub
 
-      - name: Merge upstream main into the build tree
+      - name: Resolve the upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ref }}"
+          HOW="workflow input"
+          if [ -z "$REF" ]; then
+            HOW="GitHub releases/latest"
+            REF="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                     -H "Accept: application/vnd.github+json" \
+                     "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" 2>/dev/null \
+                   | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)"
+          fi
+          if [ -z "$REF" ]; then
+            # the API is rate-limited and can answer 403 from a shared runner
+            # IP; the tag list cannot. Strict vX.Y.Z only, so a prerelease
+            # suffix (v0.12.0-rc1) never outranks the release it precedes.
+            HOW="newest vX.Y.Z tag (releases API gave nothing)"
+            REF="$(git ls-remote --tags --refs "https://github.com/${UPSTREAM_REPO}.git" 'v*' 2>/dev/null \
+                   | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                   | sort -V | tail -1 || true)"
+          fi
+          if [ -z "$REF" ]; then
+            echo "::error::no upstream release could be resolved (releases API and tag list both empty); nothing was built"
+            exit 1
+          fi
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+          echo "how=$HOW" >> "$GITHUB_OUTPUT"
+          echo "upstream release to build: $REF ($HOW)"
+
+      - name: "Lay out the build tree: the release plus this fork's files"
         id: upstream
         run: |
           set -euo pipefail
           git config user.name  "basalt-image[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          # full fetch: objects shared with upstream are not re-downloaded, and a
-          # shallow one would make the merge below impossible
-          git fetch --no-tags upstream main
-          SHA="$(git rev-parse FETCH_HEAD)"
-          echo "sha=$SHA"          >> "$GITHUB_OUTPUT"
-          echo "short=${SHA:0:12}" >> "$GITHUB_OUTPUT"
-          echo "ahead=$(git rev-list --count HEAD..$SHA)" >> "$GITHUB_OUTPUT"
+          TAG="${{ steps.release.outputs.tag }}"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null             || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "refs/tags/${TAG}" 2>/dev/null \
+            || git fetch --no-tags upstream "${TAG}"
+          SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          FORK="$(git rev-parse HEAD)"
+          echo "tag=$TAG"           >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA"           >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:12}"  >> "$GITHUB_OUTPUT"
+          # reporting only: how far fork main stands from this release. The
+          # build tree is the release, never main's unreleased commits.
+          echo "ahead=$(git rev-list --count "$SHA..$FORK")" >> "$GITHUB_OUTPUT"
 
-          OURS="$(git rev-parse HEAD)"
+          # The release tree, wholesale. Not a merge: a merge would keep every
+          # main commit this fork has already taken and rebuild exactly the
+          # unreleased tree the release is meant to replace.
+          git reset --hard "$SHA"
 
-          # Same contract as sync-upstream.yml, and this job needs the pin even
-          # more than that one does: it builds straight from the merged tree, so
-          # a cleanly merging upstream Dockerfile would silently become the
-          # recipe that ships this registry. Upstream added its own container
-          # definition on 2026-11-08, which is also the day the bare merge below
-          # started failing. Merge without committing, restore the fork paths
-          # from $OURS, then fail only on a conflict in upstream's own source.
-          git merge --no-edit --no-ff --no-commit "$SHA" \
-               -m "Merge upstream $UPSTREAM_REPO main ($SHA)" || true
-
+          # Fork-owned paths win outright, restored from fork main. rm first, then
+          # checkout: `git checkout <c> -- <dir>` only writes paths that exist in
+          # <c>, so a file the release carries and this fork does not (an upstream
+          # workflow, say) would otherwise survive into the build context.
           for p in ${FORK_PATHS}; do
             rm -rf "$p"
-            git checkout "$OURS" -- "$p"
+            git checkout "$FORK" -- "$p"
           done
-          # Staging clears the conflict entries the pin just resolved.
-          git add -A -- ${FORK_PATHS}
+          git add -A
+          # local-only commit so the tree the image was built from is a real
+          # object with a name; nothing here is pushed.
+          git commit --no-edit --no-verify \
+            -m "Build tree: upstream ${TAG} (${SHA}) plus this fork's pinned files" || true
 
-          # Still unmerged means upstream's own source collided. This fork edits
-          # none of that, so a human has to look.
-          if [ -n "$(git ls-files -u)" ]; then
-            echo "::error::Merge conflict in upstream-owned source; nothing was built or published. This fork edits none of that, so it needs a human."
-            git diff --name-only --diff-filter=U
-            git merge --abort || true
-            exit 1
-          fi
+          # A release tag that is not an ancestor of what :latest carries is worth
+          # saying out loud in the log, but it changes nothing here.
+          echo "build tree $(git rev-parse --short HEAD) = upstream ${TAG} (${SHA:0:12}) + fork paths from ${FORK:0:12}"
 
-          git commit --no-edit --no-verify || true
           # cmake/requirements.cmake reads the oldest CUDA a build accepts out of
-          # upstream's .github/workflows/release.yml, and the .github pin above
-          # deliberately keeps .github/ at this fork's copies - where there is no
-          # release.yml. So the merged tree cannot answer that question by itself and
-          # the configure would stop. Take the value off the upstream commit being
-          # built and hand it to the build; the Dockerfile writes it into the build
-          # container only. Nothing here is pushed to GitHub.
+          # upstream's .github/workflows/release.yml, and the pin above keeps
+          # .github/ at this fork's copies - where there is no release.yml. So the
+          # tree cannot answer that question by itself and the configure would
+          # stop. Take the value off the release commit and hand it to the build;
+          # the Dockerfile writes it into the build container only.
           CUDA_MIN="$(git show "$SHA:.github/workflows/release.yml" 2>/dev/null \
                        | sed -n 's/^  CUDA_VERSION: "\([0-9][0-9.]*\)".*/\1/p' | head -1)"
           if [ -z "$CUDA_MIN" ]; then
@@ -162,13 +193,16 @@ jobs:
           # Everything that changes an image's bytes besides the upstream source:
           # the container recipe, what the build context excludes, the target
           # architecture, and this workflow's own publish step. If one of these
-          # moves, a rebuild is owed even with upstream unchanged.
+          # moves, a rebuild is owed even with the release unchanged.
           TREE_HASH="$( { echo "arch=${CUDA_ARCH}"; \
                          cat Dockerfile .dockerignore .github/workflows/basalt-image.yml; } \
                        | sha256sum | cut -c1-12)"
           echo "tree_hash=$TREE_HASH" >> "$GITHUB_OUTPUT"
           echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          echo "merged upstream ${SHA:0:12}; build inputs $TREE_HASH"
+          # the release tag as a docker tag: v0.11.0 stays v0.11.0, a ref input
+          # with a slash or colon would not be a legal tag without this.
+          echo "imagetag=$(printf '%s' "$TAG" | tr '/:' '--')" >> "$GITHUB_OUTPUT"
+          echo "built upstream release ${TAG} (${SHA:0:12}); build inputs $TREE_HASH"
 
       - uses: docker/setup-buildx-action@v4
 
@@ -195,13 +229,13 @@ jobs:
           # buildx imagetools, not curl: a raw basic-auth call with this job's
           # token 401s against GHCR (measured on run 39850292553) while docker
           # login with the same token succeeds, and a gate that reads a 401 as
-          # "tag absent" would rebuild on every single schedule. Unreadable
-          # labels mean "build", never "skip" - fail toward shipping, not toward
+          # "tag absent" would rebuild on every single run. Unreadable labels
+          # mean "build", never "skip" - fail toward shipping, not toward
           # silence.
           docker buildx imagetools inspect "${IMAGE}:latest" \
             --format '{{json .Image.Config.Labels}}' > /tmp/labels.json 2>/dev/null || true
-          cur_commit="$(sed -n 's/.\"ai\.basalt\.upstream-commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/labels.json | head -1)"
-          cur_tree="$(sed -n 's/.\"ai\.basalt\.tree-hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/labels.json | head -1)"
+          cur_commit="$(sed -n 's/."ai\.basalt\.upstream-commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/labels.json | head -1)"
+          cur_tree="$(sed -n 's/."ai\.basalt\.tree-hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/labels.json | head -1)"
           {
             echo "latest_commit=$cur_commit"
             echo "latest_tree=$cur_tree"
@@ -225,6 +259,7 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.upstream.outputs.imagetag }}
             ${{ env.IMAGE }}:upstream-${{ steps.upstream.outputs.short }}
             ${{ env.IMAGE }}:upstream-${{ steps.upstream.outputs.sha }}
           build-args: |
@@ -238,6 +273,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.base.name=nvidia/cuda:${{ env.CUDA_TAG }}-runtime-ubuntu24.04
             ai.basalt.upstream-commit=${{ steps.upstream.outputs.sha }}
+            ai.basalt.upstream-tag=${{ steps.upstream.outputs.tag }}
             ai.basalt.cuda-arch=${{ env.CUDA_ARCH }}
             ai.basalt.tree-hash=${{ steps.upstream.outputs.tree_hash }}
             ai.basalt.ci-run=${{ github.run_id }}
@@ -251,16 +287,17 @@ jobs:
           {
             echo "## basalt image"
             echo ""
-            echo "- upstream commit: \`${{ steps.upstream.outputs.short }}\` (${{ steps.upstream.outputs.ahead }} new to this fork)"
+            echo "- upstream release: \`${{ steps.release.outputs.tag }}\` at \`${{ steps.upstream.outputs.short }}\` (resolved from: ${{ steps.release.outputs.how }})"
+            echo "- build tree: release tree + this fork's \`.github/\`, \`Dockerfile\`, \`.dockerignore\` (fork main stands ${{ steps.upstream.outputs.ahead }} commit(s) ahead of the release; those are not built)"
             echo "- build inputs: \`${{ steps.upstream.outputs.tree_hash }}\`"
             case "${{ steps.gate.outputs.skip }}:${{ job.status }}" in
               true:*)
-                echo "- **skipped** - \`${IMAGE}:latest\` already carries this commit and these build inputs."
+                echo "- **skipped** - \`:latest\` already carries this release and these build inputs."
                 ;;
               *:success)
-                echo "- \`${IMAGE}:latest\` = \`upstream-${{ steps.upstream.outputs.short }}\`"
+                echo "- \`${IMAGE}:latest\` = \`${{ steps.release.outputs.tag }}\` (\`upstream-${{ steps.upstream.outputs.short }}\`)"
                 echo "- engine version, shown at Hardware > Engine > Build: \`0.0.1+${{ steps.upstream.outputs.short }}\`"
-                echo "- rebuild recipe: upstream@\`${{ steps.upstream.outputs.sha }}\` + this fork's Dockerfile and .dockerignore"
+                echo "- rebuild recipe: upstream release \`${{ steps.release.outputs.tag }}\` (\`${{ steps.upstream.outputs.sha }}\`) + this fork's Dockerfile and .dockerignore"
                 echo "- not applied here: the host picks :latest up on its own 04:00 Europe/Amsterdam poll."
                 ;;
               *)

@@ -1,28 +1,46 @@
 name: sync-upstream
 
-# Keeps fork main equal to jesdga95/basalt main plus this fork's own files: one
-# merge commit a day, ahead of the image build.
+# Keeps fork main equal to the LATEST UPSTREAM RELEASE plus this fork's own
+# files: one merge commit per release, never one per upstream commit.
 #
-#   00:30 UTC  this workflow       upstream main -> fork main
-#   01:15 UTC  basalt-image.yml    merge -> build -> publish :latest
-#   03:30 UTC  host refresh        :latest -> the running container
+# WHY RELEASES AND NOT main. Upstream main moves dozens of commits a day and
+# none of them is promised to run: the 2026-12-27 nightly (upstream
+# 2ce8e1e6a481) segfaults at engine start on this box, and it reached the
+# running container because HEAD-tracking shipped every unreleased commit the
+# same night it landed. A release tag is the upstream author's own statement
+# that a tree is meant to be run, and the release cadence is frequent enough
+# (12 releases in the last month) that waiting costs days, not weeks.
 #
-# Why sync main at all, when the image build merges upstream into its own runner
-# tree and never needs main:
-#   - the fork's Code tab becomes the source the shipped image was built from, so
-#     a line in a bug report exists on GitHub;
+#   20:30 local   host trigger      dispatch this workflow (Unraid User Script
+#                                   'basalt fork sync'; GitHub's own cron here
+#                                   is dead for days at a time and is kept only
+#                                   as a second, redundant path)
+#   19:30 UTC     this workflow     upstream release tag -> fork main
+#   next          basalt-image.yml  the same tag -> build -> publish :latest
+#   04:00 CET     Watchtower        :latest -> the running container
+#
+# The upstream target is the latest GitHub release (releases/latest, which
+# excludes drafts and prereleases), with the newest vX.Y.Z tag as fallback.
+# workflow_dispatch takes an optional ref input, so a human can still sync an
+# arbitrary tag (or main) by hand when a fix has to ship before the next
+# release: `gh workflow run sync-upstream.yml -f ref=<tag>`.
+#
+# Why sync main at all, when the image build needs no help from main:
+#   - the fork's Code tab becomes the source the shipped image was built from,
+#     so a line in a bug report exists on GitHub;
 #   - the immutable upstream-<sha> image tags then name commits reachable from
 #     this fork's main, not just from upstream;
-#   - a merge conflict surfaces in a workflow whose only job is merging, with the
-#     conflicted paths in its log, instead of halfway through an image build.
+#   - a merge conflict surfaces in a workflow whose only job is merging, with
+#     the conflicted paths in its log, instead of halfway through an image build.
 #
-# A stalled sync costs provenance, not updates: basalt-image.yml merges upstream
-# independently, so the box keeps receiving images while main sits.
+# A stalled sync costs provenance, not updates: basalt-image.yml resolves and
+# fetches the same tag on its own, so the box keeps receiving images while main
+# sits.
 #
 # Upstream grew its own container recipe and CI on 2026-11-08 (a Dockerfile, a
 # .dockerignore, .github/workflows/release.yml, a rewritten ci.yml). Those paths
-# now collide with this fork's pinned copies whenever upstream touches them, so
-# the merge takes the fork's side for pinned paths and reports what it declined,
+# collide with this fork's pinned copies whenever upstream touches them, so the
+# merge takes the fork's side for pinned paths and reports what it declined,
 # instead of aborting. Upstream's own source still conflicts loudly, and the
 # decision to adopt upstream's container recipe is a human one: see
 # services.basalt.image_ci in the netvault before changing FORK_PATHS.
@@ -45,17 +63,20 @@ name: sync-upstream
 #     pinned away, so that deliberateness stays possible.
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag to sync (default: the latest release)"
+        type: string
+        default: ""
   schedule:
-    # 18:30 UTC. Deliberately nowhere near the build it feeds. GitHub
-    # delivers `schedule` events to this account 2h17m to 4h59m late
-    # (measured 2026-10-21..27 across basalt, mnemory and intervals-icu-mcp;
-    # createdAt == startedAt, so it is the scheduler, not queueing). A cron
-    # chosen for a tidy local hour therefore has no margin at all. Worst
-    # observed lag puts this run at ~23:30 UTC, still ~7h ahead of the
-    # 04:00 Europe/Amsterdam Watchtower poll. The image build is chained to
-    # this workflow via workflow_run, so it follows within about a minute of
-    # this one finishing instead of racing its own cron.
+    # 18:30 UTC. Deliberately nowhere near the build it feeds, and redundant
+    # with the host trigger since GitHub stopped delivering this cron for days
+    # at a time (2026-12-21..23, and again from 12-25). Worst observed lag
+    # (+4h59m) still leaves it hours ahead of the 04:00 Europe/Amsterdam
+    # Watchtower poll. The image build is chained to this workflow via
+    # workflow_run, so it follows within about a minute of this one finishing
+    # instead of racing its own cron.
     - cron: "30 18 * * *"
 
 permissions:
@@ -72,7 +93,7 @@ env:
 
 jobs:
   sync:
-    name: Merge upstream main into fork main
+    name: Merge the latest upstream release into fork main
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -82,25 +103,64 @@ jobs:
           fetch-depth: 0
           persist-credentials: false   # the push below supplies its own credential
 
-      - name: Merge upstream, fork paths pinned
+      - name: Resolve the upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ref }}"
+          HOW="workflow input"
+          if [ -z "$REF" ]; then
+            HOW="GitHub releases/latest"
+            REF="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                     -H "Accept: application/vnd.github+json" \
+                     "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" 2>/dev/null \
+                   | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)"
+          fi
+          if [ -z "$REF" ]; then
+            # the API is rate-limited and can answer 403 from a shared runner
+            # IP; the tag list cannot. Strict vX.Y.Z only, so a prerelease
+            # suffix (v0.12.0-rc1) never outranks the release it precedes.
+            HOW="newest vX.Y.Z tag (releases API gave nothing)"
+            REF="$(git ls-remote --tags --refs "https://github.com/${UPSTREAM_REPO}.git" 'v*' 2>/dev/null \
+                   | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                   | sort -V | tail -1 || true)"
+          fi
+          if [ -z "$REF" ]; then
+            echo "::error::no upstream release could be resolved (releases API and tag list both empty); main is untouched"
+            exit 1
+          fi
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+          echo "how=$HOW" >> "$GITHUB_OUTPUT"
+          echo "upstream release to sync: $REF ($HOW)"
+
+      - name: Merge the release, fork paths pinned
         id: merge
         run: |
           set -euo pipefail
           git config user.name  "basalt-sync[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           OURS="$(git rev-parse HEAD)"
+          TAG="${{ steps.release.outputs.tag }}"
           echo "before=$OURS" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"      >> "$GITHUB_OUTPUT"
 
-          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch --no-tags upstream main
-          SHA="$(git rev-parse FETCH_HEAD)"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null             || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          # the release tag, and only the tag: --no-tags keeps upstream's tag
+          # namespace out of this repo, where a stray v* tag would confuse the
+          # next resolution. The second form is for a ref input that names a
+          # branch instead of a tag.
+          git fetch --no-tags upstream "refs/tags/${TAG}" 2>/dev/null \
+            || git fetch --no-tags upstream "${TAG}"
+          SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
           echo "sha=$SHA"              >> "$GITHUB_OUTPUT"
           echo "short=${SHA:0:12}"     >> "$GITHUB_OUTPUT"
           echo "behind=$(git rev-list --count HEAD..$SHA)" >> "$GITHUB_OUTPUT"
 
           if git merge-base --is-ancestor "$SHA" HEAD; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "main already carries upstream ${SHA:0:12}; nothing to merge"
+            echo "main already carries upstream ${TAG} (${SHA:0:12}); nothing to merge"
             exit 0
           fi
 
@@ -112,7 +172,7 @@ jobs:
           # upstream's OWN source still stops the job - see the check after the
           # pin.
           git merge --no-edit --no-ff --no-commit "$SHA" \
-               -m "Merge upstream ${UPSTREAM_REPO} main ($SHA)" || true
+               -m "Merge upstream ${UPSTREAM_REPO} ${TAG} ($SHA)" || true
 
           # Record what the merge wanted to do to paths this fork owns, before it
           # is undone. The report used to diff $OURS against the amended HEAD - a
@@ -135,7 +195,7 @@ jobs:
           # This fork edits none of that, so it is a real problem and must not be
           # resolved by quietly taking one side.
           if [ -n "$(git ls-files -u)" ]; then
-            echo "::error::Merge conflict in upstream-owned source. main is unchanged, nothing was pushed, and no image is blocked - basalt-image.yml merges upstream on its own."
+            echo "::error::Merge conflict in upstream-owned source. main is unchanged, nothing was pushed, and no image is blocked - basalt-image.yml fetches the release tag on its own."
             git diff --name-only --diff-filter=U || true
             git merge --abort || true
             exit 1
@@ -163,7 +223,7 @@ jobs:
             exit 0
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "merged ${SHA:0:12}: $(git diff --shortstat "$OURS" HEAD || echo no file changes)"
+          echo "merged ${TAG} (${SHA:0:12}): $(git diff --shortstat "$OURS" HEAD || echo no file changes)"
 
       - name: Push main
         if: steps.merge.outputs.changed == 'true'
@@ -182,10 +242,11 @@ jobs:
           {
             echo "## basalt fork sync"
             echo ""
-            echo "- upstream: \`${{ steps.merge.outputs.short }}\` (${{ steps.merge.outputs.behind }} commits behind before the merge)"
+            echo "- upstream release: \`${{ steps.release.outputs.tag }}\` at \`${{ steps.merge.outputs.short }}\` (resolved from: ${{ steps.release.outputs.how }})"
+            echo "- main was ${{ steps.merge.outputs.behind }} commit(s) behind that tag before the merge"
             case "${{ steps.merge.outputs.changed }}:${{ job.status }}" in
-              true:success) echo "- fork main fast-merged to upstream \`${{ steps.merge.outputs.short }}\`; \`.github/\`, \`Dockerfile\` and \`.dockerignore\` kept as this fork's." ;;
-              false:success) echo "- **no push** - main already matched, or the merge cancelled out." ;;
+              true:success) echo "- fork main merged to upstream release \`${{ steps.release.outputs.tag }}\` (\`${{ steps.merge.outputs.short }}\`); \`.github/\`, \`Dockerfile\` and \`.dockerignore\` kept as this fork's." ;;
+              false:success) echo "- **no push** - main already carried this release, or the merge cancelled out." ;;
               *) echo "- **not pushed** - main is unchanged. The image build does not depend on this." ;;
             esac
             if [ -s /tmp/pinned.txt ]; then
