@@ -234,8 +234,19 @@ jobs:
           # silence.
           docker buildx imagetools inspect "${IMAGE}:latest" \
             --format '{{json .Image.Config.Labels}}' > /tmp/labels.json 2>/dev/null || true
-          cur_commit="$(sed -n 's/."ai\.basalt\.upstream-commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/labels.json | head -1)"
-          cur_tree="$(sed -n 's/."ai\.basalt\.tree-hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/labels.json | head -1)"
+          # Parse the label document rather than sed it. The sed version of this
+          # extraction kept the JSON line's leading indent inside the capture, so
+          # cur_commit came back as " 14a54d72..." with a stray space, never equalled
+          # WANT_COMMIT, and the gate rebuilt on EVERY run from the day it was written
+          # until 2026-12-28 (it skipped 0 times across 40+ builds). python3 is always
+          # on the runner; an unreadable labels.json yields an empty value, which the
+          # check below reads as BUILD, never as SKIP - fail toward shipping.
+          label_of() {
+            python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
+              /tmp/labels.json "$1" 2>/dev/null || true
+          }
+          cur_commit="$(label_of ai.basalt.upstream-commit)"
+          cur_tree="$(label_of ai.basalt.tree-hash)"
           {
             echo "latest_commit=$cur_commit"
             echo "latest_tree=$cur_tree"
